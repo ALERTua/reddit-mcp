@@ -732,7 +732,7 @@ requires-dist = [
 provides-extras = ["browser"]
 
 [package.metadata.requires-dev]
-dev = [{ name = "pytest", specifier = ">=9.2.0" }]
+dev = [{ name = "pytest" }]
 
 [[package]]
 name = "referencing"
