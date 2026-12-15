@@ -216,6 +216,7 @@ class RedditClient:
         self.modhash: Optional[str] = None
         self.username: Optional[str] = None
         self.logged_in = False
+        self.search_json_blocked = False  # search.json answered 403 in this process
 
     def _get_modhash_from_page(self) -> Optional[str]:
         """Fetch modhash from old.reddit.com page."""
@@ -804,8 +805,13 @@ class RedditClient:
         url = f"{BASE_URL}/r/{subreddit}/search.json?{urlencode(params)}"
 
         self._ensure_logged_in()
-        resp = self._request("GET", url)
-        if resp.status_code == 403:
+        # Each 403 costs one request of the rate limit, so after the first 403 the
+        # search skips search.json for the life of the process
+        resp = None
+        if not self.search_json_blocked:
+            resp = self._request("GET", url)
+            self.search_json_blocked = resp.status_code == 403
+        if self.search_json_blocked:
             # Reddit blocks the .json search for a logged-in session, and also its
             # Atom feed, but still serves the HTML search page of old.reddit.com.
             page = self._get_search_html(f"{BASE_URL}/r/{subreddit}/search?{urlencode(params)}")
