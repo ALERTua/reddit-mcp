@@ -184,6 +184,21 @@ reddit delete t1_xyz789
 
 ---
 
+## Rate Limit
+
+Reddit allows 100 requests for each account in a fixed 10-minute window. The window resets at :00, :10, :20 and so on. Every answer counts, also an HTTP 403, and other clients of the same account (your browser, another machine) use the same count.
+
+All tools of one server share one rate limiter:
+
+- After an HTTP 429, or after an answer with no request left, the server sends no request to Reddit until the window resets.
+- If the reset comes within 60 seconds, a tool call waits for it and then returns its result.
+- If the reset is further away, the call returns at once with `HTTP 429: Reddit rate limit, it resets in N s`.
+- A write is never retried.
+
+A search costs one request: after the first HTTP 403 on `search.json`, the server reads the HTML search page directly.
+
+---
+
 ## Why This Exists
 
 Reddit severely restricted third-party API access in 2023 and stopped issuing new free API keys entirely in December 2025. If you want to build something that interacts with Reddit programmatically, your options are:

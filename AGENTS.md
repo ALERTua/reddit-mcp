@@ -14,15 +14,17 @@ reddit-mcp is an MCP server and a CLI that read and write Reddit with the `reddi
 
 | Path | What it holds |
 |---|---|
-| `reddit_mcp/reddit.py` | `RedditClient`: the session, the reads (`read_post`, `thread_search`, `read_listing`, `search`, `inbox`), the writes, `auth_from_browser`, and the `reddit` CLI |
+| `reddit_mcp/reddit.py` | `RateLimiter`, which each request of the session passes; `RedditClient`: the session, the reads (`read_post`, `thread_search`, `read_listing`, `search`, `inbox`), the writes, `auth_from_browser`, and the `reddit` CLI |
 | `reddit_mcp/server.py` | the MCP tools, their dispatch, and the layer for `mcp` 1.x and 2.x |
-| `pyproject.toml`, `uv.lock` | the package, its dependencies and the extra `browser` |
+| `tests/` | unit tests on `httpx.MockTransport` with a fake clock: they never reach Reddit and never wait |
+| `pyproject.toml`, `uv.lock` | the package, its dependencies, the extra `browser` and the `dev` group |
 
 ## Commands
 
 - Start the MCP server from the clone: `uvx --from . reddit-mcp`.
 - Read a thread with the CLI: `uvx --from . reddit read <url> --json`.
 - Update the lock file after a change of `pyproject.toml`: `uv lock`.
+- Run the tests: `uv run --python 3.14 pytest`. Give `--python 3.14`, because `uv.lock` holds `pywin32` 311, which has no wheel for CPython 3.15 on Windows.
 
 ## Boundaries
 
