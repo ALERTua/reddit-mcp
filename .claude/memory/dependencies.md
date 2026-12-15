@@ -21,4 +21,5 @@ metadata:
 
 ## Python versions
 
+- On Windows, `uv run` and `uv sync` in the clone fail on CPython 3.15, because `uv.lock` holds `pywin32` 311, which has no `cp315` wheel. uv takes the newest installed Python, so give `--python 3.14`.
 - `requires-python` is `>=3.10`. The server starts on CPython 3.12, 3.13, 3.14 and 3.15 with mcp 1.30 and with mcp 2.3. Before you use a syntax newer than 3.10, raise `requires-python`.

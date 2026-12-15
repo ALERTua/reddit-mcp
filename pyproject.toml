@@ -50,3 +50,11 @@ packages = ["reddit_mcp"]
 
 [tool.hatch.build.targets.sdist]
 include = ["reddit_mcp"]
+
+[dependency-groups]
+dev = [
+    "pytest",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

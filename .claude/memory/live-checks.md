@@ -5,7 +5,8 @@ metadata:
   type: reference
 ---
 
-- The repository has no automatic tests. Make sure of a change with a live probe against Reddit.
+- The unit tests in `tests/` run on `httpx.MockTransport` with a fake clock: `uv run --python 3.14 pytest`. Give each new behavior a test there. Make sure of a change of the Reddit endpoints with a live probe against Reddit too, because the mocks hold only the answers that we know.
+- Do not provoke a 429 in a live check, because it uses up the window of the account for up to 10 minutes. Test the 429 paths with the mocks.
 - Write each probe to a script file. The script imports `reddit_mcp.reddit` and uses `RedditClient`, so that it sends the same headers and the same cookie as the server. Run it from the clone with `PYTHONPATH` set to the clone: `uv run --no-project --with httpx python <script>`.
 - A probe prints only status codes, sizes and counts. It never prints the cookie, `session.json` or a request header.
 - Each probe uses the rate limit window of the session, which the MCP server uses too. Before a measurement of more than about 40 requests, read `x-ratelimit-remaining` and `x-ratelimit-reset` from a GET of `message/unread.json?limit=1`. When few requests are left, wait for the reset in the script.

@@ -9,9 +9,12 @@ Copyright (C) 2026 Iris Thomas. Released under the Unlicense.
 
 import html
 import json
+import logging
 import os
+import random
 import re
 import sys
+import threading
 import time
 import xml.etree.ElementTree as ET
 from datetime import datetime
@@ -20,6 +23,8 @@ from typing import Optional
 from urllib.parse import urlencode
 
 import httpx
+
+logger = logging.getLogger("reddit-mcp")
 
 # Session file location (configurable via env)
 SESSION_DIR = Path(os.environ.get("REDDIT_SESSION_DIR", Path.home() / ".config" / "reddit-mcp"))
@@ -44,12 +49,90 @@ THREAD_LIMIT = 500              # comments that Reddit sends in the first page
 MORE_BATCH = 100                # comment ids per /api/morechildren request
 MAX_THREAD_REQUESTS = 30        # hard cap on requests for one thread, retries included
 REQUEST_DELAY = 1.0             # seconds between the requests of one thread
-RETRY_DELAYS = (2.0, 4.0, 8.0)  # backoff after HTTP 429, 5xx or a network error
+RETRY_DELAYS = (2.0, 4.0, 8.0)  # backoff after HTTP 5xx or a network error
 RETRY_STATUSES = (429, 500, 502, 503, 504)
-# Reddit allows about 100 requests per 10 minutes for a session and tells the
-# rest in the x-ratelimit-* headers. A thread read keeps a reserve for other tools.
+# Reddit allows 100 requests for each account in a fixed 10-minute window that starts
+# at :00, :10, :20 and so on, and tells the rest in the x-ratelimit-* headers. Each
+# answer counts, a 403 too, and other clients of the same account use the same count.
+# A thread read keeps a reserve for other tools.
 RATE_RESERVE = 10               # stop expanding a thread below this many requests left
-MAX_RATE_WAIT = 20.0            # wait for a rate limit reset only when it is this close
+RATE_WINDOW = 600.0             # seconds of one rate limit window, aligned to the clock
+MAX_RATE_WAIT = 60.0            # wait for a reset only when it is this close: an MCP client
+                                # can stop a long tool call, mcpproxy for example after 2 minutes
+RESET_MARGIN = 2.0              # seconds added to each reset, because Reddit rounds it
+RESET_JITTER = 1.0              # random spread of the margin, so waiting calls do not wake together
+
+
+class RateLimited(Exception):
+    """Reddit refuses requests until its rate limit window resets."""
+
+    def __init__(self, seconds: float):
+        self.seconds = seconds
+        super().__init__(f"HTTP 429: Reddit rate limit, it resets in {seconds:.0f} s. "
+                         "The server sends no request to Reddit until then.")
+
+
+def _header_float(headers: httpx.Headers, name: str) -> Optional[float]:
+    try:
+        return float(headers[name])
+    except (KeyError, ValueError):
+        return None
+
+
+class RateLimiter:
+    """The rate limit state of one client, shared by all its requests in all threads.
+
+    After an HTTP 429, or after an answer with no request left, no request goes out
+    until the window resets. A request that meets a short block waits for its end.
+    A request that meets a longer block raises RateLimited and is not sent.
+    """
+
+    def __init__(self, clock=None, wall_clock=None, sleep=None, rand=None):
+        self._clock = clock or time.monotonic
+        self._wall_clock = wall_clock or time.time
+        self._sleep = sleep or time.sleep
+        self._rand = rand or random.uniform
+        self._lock = threading.Lock()
+        self._blocked_until = 0.0
+
+    def seconds_left(self) -> float:
+        """Seconds until the block ends, 0 when no block holds."""
+        with self._lock:
+            return max(self._blocked_until - self._clock(), 0.0)
+
+    def before_request(self, request: Optional[httpx.Request] = None) -> None:
+        """Wait for a short block to end. Raise RateLimited for a longer one."""
+        wait = self.seconds_left()
+        if wait <= 0:
+            return
+        if wait > MAX_RATE_WAIT:
+            raise RateLimited(wait)
+        logger.info("Reddit rate limit: waiting %.0f s for the reset", wait)
+        self._sleep(wait)
+
+    def after_response(self, response: httpx.Response) -> None:
+        """Block the next requests after a 429, or when no request is left."""
+        headers = response.headers
+        remaining = _header_float(headers, "x-ratelimit-remaining")
+        reset = _header_float(headers, "x-ratelimit-reset")
+        if response.status_code == 429:
+            delay = _header_float(headers, "retry-after")
+            if delay is None:
+                delay = reset
+            if delay is None:
+                delay = RATE_WINDOW - self._wall_clock() % RATE_WINDOW
+            logger.warning(
+                "Reddit answered HTTP 429 (x-ratelimit-used=%s, x-ratelimit-remaining=%s, "
+                "x-ratelimit-reset=%s, retry-after=%s): no request goes out for %.0f s",
+                headers.get("x-ratelimit-used"), headers.get("x-ratelimit-remaining"),
+                headers.get("x-ratelimit-reset"), headers.get("retry-after"), delay)
+        elif remaining is not None and remaining <= 0 and reset is not None:
+            delay = reset
+        else:
+            return
+        until = self._clock() + delay + RESET_MARGIN + self._rand(-RESET_JITTER, RESET_JITTER)
+        with self._lock:
+            self._blocked_until = max(self._blocked_until, until)
 
 
 def _html_thing_to_json(thing: dict) -> dict:
@@ -121,16 +204,23 @@ def load_session() -> Optional[dict]:
 class RedditClient:
     """Reddit client for both reading and writing."""
 
-    def __init__(self):
-        self.session = httpx.Client(headers=HEADERS, follow_redirects=True, timeout=30.0)
+    def __init__(self, transport: Optional[httpx.BaseTransport] = None,
+                 rate: Optional[RateLimiter] = None):
+        # Each request of the session, a write too, passes the shared rate limiter
+        self.rate = rate or RateLimiter()
+        self.session = httpx.Client(headers=HEADERS, follow_redirects=True, timeout=30.0,
+                                    transport=transport,
+                                    event_hooks={"request": [self.rate.before_request],
+                                                 "response": [self.rate.after_response]})
         self.session.headers.update(HEADERS)
         self.modhash: Optional[str] = None
         self.username: Optional[str] = None
         self.logged_in = False
+        self.search_json_blocked = False  # search.json answered 403 in this process
 
     def _get_modhash_from_page(self) -> Optional[str]:
         """Fetch modhash from old.reddit.com page."""
-        resp = self.session.get(BASE_URL)
+        resp = self._request("GET", BASE_URL)
         match = re.search(r'modhash["\s:]+([a-z0-9]+)', resp.text)
         if match:
             return match.group(1)
@@ -205,15 +295,24 @@ class RedditClient:
 
         return url
 
-    def _request(self, method: str, url: str, counter: dict, **kwargs) -> httpx.Response:
-        """Send one request with a retry and backoff on HTTP 429, 5xx or a network error.
+    def _request(self, method: str, url: str, counter: Optional[dict] = None,
+                 **kwargs) -> httpx.Response:
+        """Send one request with a retry on HTTP 429, 5xx or a network error.
+
+        After a 5xx or a network error the next attempt waits RETRY_DELAYS. After a 429
+        the shared rate limiter holds the next attempt until the window resets, or raises
+        RateLimited when the reset is more than MAX_RATE_WAIT away. A second 429 raises
+        RateLimited at once.
 
         Each attempt adds one to counter["requests"], so the caller can enforce its cap.
         The rate limit headers of the last answer go to counter["rate_remaining"] and
         counter["rate_reset"].
         """
+        if counter is None:
+            counter = {"requests": 0}
+        last_status = None
         for attempt, delay in enumerate((0.0, *RETRY_DELAYS)):
-            if delay:
+            if delay and last_status != 429:
                 time.sleep(delay)
             counter["requests"] += 1
             try:
@@ -221,6 +320,7 @@ class RedditClient:
             except httpx.TransportError:
                 if attempt == len(RETRY_DELAYS) or counter["requests"] >= MAX_THREAD_REQUESTS:
                     raise
+                last_status = None
                 continue
             try:
                 counter["rate_remaining"] = float(resp.headers["x-ratelimit-remaining"])
@@ -229,11 +329,9 @@ class RedditClient:
                 pass
             if resp.status_code not in RETRY_STATUSES or counter["requests"] >= MAX_THREAD_REQUESTS:
                 return resp
-            if resp.status_code == 429:
-                reset = counter.get("rate_reset", 0.0)
-                if reset > MAX_RATE_WAIT:
-                    return resp
-                time.sleep(reset)
+            if resp.status_code == 429 and last_status == 429:
+                raise RateLimited(self.rate.seconds_left())
+            last_status = resp.status_code
         return resp
 
     def read_post(self, url: str, depth: Optional[int] = None,
@@ -263,10 +361,10 @@ class RedditClient:
         self._ensure_logged_in()
         counter = {"requests": 0}
         params = {"limit": THREAD_LIMIT, "raw_json": 1}
-        resp = self._request("GET", f"{url}.json", counter, params=params)
-        if resp.status_code == 429:
-            return {"success": False, "error": f"HTTP 429: Reddit rate limit, "
-                                               f"it resets in {counter.get('rate_reset', 0):.0f} s"}
+        try:
+            resp = self._request("GET", f"{url}.json", counter, params=params)
+        except RateLimited as e:
+            return {"success": False, "error": str(e)}
         if resp.status_code != 200:
             return {"success": False, "error": f"HTTP {resp.status_code}"}
 
@@ -364,14 +462,19 @@ class RedditClient:
                 if rest:
                     stubs.insert(0, {**stub, "children": rest, "count": len(rest)})
                     ids = ids[:MORE_BATCH]
-                resp = self._request("POST", f"{BASE_URL}/api/morechildren", counter, data={
-                    "api_type": "json",
-                    "link_id": link_id,
-                    "children": ",".join(ids),
-                    "limit_children": "false",
-                    "sort": sort,
-                    "raw_json": 1,
-                })
+                try:
+                    resp = self._request("POST", f"{BASE_URL}/api/morechildren", counter, data={
+                        "api_type": "json",
+                        "link_id": link_id,
+                        "children": ",".join(ids),
+                        "limit_children": "false",
+                        "sort": sort,
+                        "raw_json": 1,
+                    })
+                except RateLimited as e:
+                    stubs.insert(0, {**stub, "children": ids, "count": len(ids)})
+                    errors.append(str(e))
+                    break
                 try:
                     things = resp.json()["json"]["data"]["things"] if resp.status_code == 200 else None
                 except (json.JSONDecodeError, KeyError, TypeError):
@@ -402,8 +505,13 @@ class RedditClient:
             else:
                 # "Continue this thread": read the permalink of the parent comment
                 parent_id = stub['parent_id']
-                resp = self._request("GET", f"{url}/{parent_id.removeprefix('t1_')}.json",
-                                     counter, params=params)
+                try:
+                    resp = self._request("GET", f"{url}/{parent_id.removeprefix('t1_')}.json",
+                                         counter, params=params)
+                except RateLimited as e:
+                    stubs.insert(0, stub)
+                    errors.append(str(e))
+                    break
                 try:
                     sub = resp.json()[1]['data']['children'] if resp.status_code == 200 else None
                 except (json.JSONDecodeError, KeyError, IndexError, TypeError):
@@ -537,7 +645,7 @@ class RedditClient:
 
     def _get_rss(self, url: str) -> dict:
         """Read a Reddit Atom feed and return its posts in the listing shape."""
-        resp = self.session.get(url)
+        resp = self._request("GET", url)
         if resp.status_code != 200:
             return {"success": False, "error": f"HTTP {resp.status_code}"}
 
@@ -580,7 +688,7 @@ class RedditClient:
         data-fullname="t3_..." attribute. The page has no post URL and no is_self flag,
         so these fields are None.
         """
-        resp = self.session.get(url)
+        resp = self._request("GET", url)
         if resp.status_code != 200:
             return {"success": False, "error": f"HTTP {resp.status_code}"}
 
@@ -626,7 +734,7 @@ class RedditClient:
         url = f"{BASE_URL}/r/{subreddit}/{sort}.json?limit={fetch_count}"
 
         self._ensure_logged_in()
-        resp = self.session.get(url)
+        resp = self._request("GET", url)
         if resp.status_code == 403:
             # Reddit blocks the .json listings but still serves the Atom feed.
             rss = self._get_rss(f"{BASE_URL}/r/{subreddit}/{sort}.rss?limit={fetch_count}")
@@ -697,8 +805,13 @@ class RedditClient:
         url = f"{BASE_URL}/r/{subreddit}/search.json?{urlencode(params)}"
 
         self._ensure_logged_in()
-        resp = self.session.get(url)
-        if resp.status_code == 403:
+        # Each 403 costs one request of the rate limit, so after the first 403 the
+        # search skips search.json for the life of the process
+        resp = None
+        if not self.search_json_blocked:
+            resp = self._request("GET", url)
+            self.search_json_blocked = resp.status_code == 403
+        if self.search_json_blocked:
             # Reddit blocks the .json search for a logged-in session, and also its
             # Atom feed, but still serves the HTML search page of old.reddit.com.
             page = self._get_search_html(f"{BASE_URL}/r/{subreddit}/search?{urlencode(params)}")
@@ -1002,7 +1115,7 @@ class RedditClient:
             return {"success": False, "error": "Not logged in"}
 
         url = f"{BASE_URL}/message/{'unread' if unread_only else 'inbox'}.json"
-        resp = self.session.get(url, params={"limit": limit})
+        resp = self._request("GET", url, params={"limit": limit})
 
         if resp.status_code != 200:
             return {"success": False, "error": f"HTTP {resp.status_code}"}
@@ -1169,7 +1282,7 @@ class RedditClient:
             return {"success": False, "error": "Not logged in"}
 
         url = f"{BASE_URL}/message/{'unread' if unread_only else 'inbox'}.json"
-        resp = self.session.get(url, params={"limit": limit})
+        resp = self._request("GET", url, params={"limit": limit})
 
         if resp.status_code != 200:
             return {"success": False, "error": f"HTTP {resp.status_code}"}
@@ -1383,6 +1496,14 @@ def auth_from_browser(browser: str = None) -> dict:
 
 
 def main():
+    try:
+        _main()
+    except RateLimited as e:
+        print(f"Error: {e}", file=sys.stderr)
+        sys.exit(1)
+
+
+def _main():
     import argparse
 
     parser = argparse.ArgumentParser(
