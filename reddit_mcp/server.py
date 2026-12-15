@@ -13,7 +13,7 @@ from mcp.server import Server
 from mcp.server.stdio import stdio_server
 from mcp.types import Tool, TextContent, ListToolsResult, CallToolResult
 
-from .reddit import RedditClient
+from .reddit import RateLimited, RedditClient
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("reddit-mcp")
@@ -362,6 +362,9 @@ async def call_tool(name: str, arguments: dict[str, Any]) -> list[TextContent]:
         result = await _dispatch_tool(name, arguments)
         # Compact JSON: a full comment tree is large, and MCP clients cut long answers
         return [TextContent(type="text", text=json.dumps(result, ensure_ascii=False, separators=(",", ":")))]
+    except RateLimited as e:
+        # An expected answer, not a fault: the rate limiter already logged the 429
+        return [TextContent(type="text", text=json.dumps({"success": False, "error": str(e)}, indent=2))]
     except Exception as e:
         logger.exception(f"Error in {name}")
         return [TextContent(
