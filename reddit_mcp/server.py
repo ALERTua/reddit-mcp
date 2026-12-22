@@ -356,26 +356,30 @@ async def _dispatch_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]
         return {"success": False, "error": f"Unknown tool: {name}"}
 
 
+class ToolFailed(Exception):
+    """A failed tool call. The message is the JSON answer for the client."""
+
+
 async def call_tool(name: str, arguments: dict[str, Any]) -> list[TextContent]:
-    """Execute a Reddit tool."""
+    """Execute a Reddit tool. Raise ToolFailed when the tool fails."""
     try:
         result = await _dispatch_tool(name, arguments)
-        # Compact JSON: a full comment tree is large, and MCP clients cut long answers
-        return [TextContent(type="text", text=json.dumps(result, ensure_ascii=False, separators=(",", ":")))]
     except RateLimited as e:
         # An expected answer, not a fault: the rate limiter already logged the 429
-        return [TextContent(type="text", text=json.dumps({"success": False, "error": str(e)}, indent=2))]
+        result = {"success": False, "error": str(e)}
     except Exception as e:
         logger.exception(f"Error in {name}")
-        return [TextContent(
-            type="text",
-            text=json.dumps({"success": False, "error": str(e)}, indent=2)
-        )]
+        result = {"success": False, "error": str(e)}
+    # Compact JSON: a full comment tree is large, and MCP clients cut long answers
+    text = json.dumps(result, ensure_ascii=False, separators=(",", ":"))
+    if not result["success"]:
+        raise ToolFailed(text)
+    return [TextContent(type="text", text=text)]
 
 
 # Compatibility layer: Support both MCP 1.x and MCP 2.x
 if hasattr(Server, "list_tools"):
-    # MCP 1.x API
+    # MCP 1.x API: the library answers an exception of call_tool with isError and its message
     server = Server("reddit-mcp")
     server.list_tools()(list_tools)
     server.call_tool()(call_tool)
@@ -386,7 +390,10 @@ else:
         return ListToolsResult(tools=tools)
 
     async def _on_call_tool(context, params) -> CallToolResult:
-        content = await call_tool(params.name, params.arguments or {})
+        try:
+            content = await call_tool(params.name, params.arguments or {})
+        except ToolFailed as e:
+            return CallToolResult(content=[TextContent(type="text", text=str(e))], isError=True)
         return CallToolResult(content=content)
 
     server = Server("reddit-mcp", on_list_tools=_on_list_tools, on_call_tool=_on_call_tool)
