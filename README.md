@@ -192,7 +192,7 @@ All tools of one server share one rate limiter:
 
 - After an HTTP 429, or after an answer with no request left, the server sends no request to Reddit until the window resets.
 - If the reset comes within 60 seconds, a tool call waits for it and then returns its result.
-- If the reset is further away, the call returns at once with `HTTP 429: Reddit rate limit, it resets in N s`.
+- If the reset is further away, the call returns at once with `HTTP 429: Reddit rate limit, it resets in N s`. Like each failed tool call, this answer has `isError: true`.
 - A write is never retried.
 
 A search costs one request: after the first HTTP 403 on `search.json`, the server reads the HTML search page directly.

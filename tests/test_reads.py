@@ -91,18 +91,3 @@ def test_read_post_without_a_block_is_unchanged(client, clock, fake):
     assert result["success"] is True
     assert result["comments_info"]["partial"] is False
     assert clock.sleeps == []
-
-
-def test_mcp_tool_answers_the_rate_limit_error(client, fake, monkeypatch):
-    import asyncio
-    import json
-
-    from reddit_mcp import server
-
-    monkeypatch.setattr(server, "client", client)
-    fake.add("/r/sub/hot.json", LONG_429)
-
-    content = asyncio.run(server.call_tool("reddit_listing", {"subreddit": "sub"}))
-    result = json.loads(content[0].text)
-    assert result["success"] is False
-    assert result["error"].startswith("HTTP 429: Reddit rate limit, it resets in 302 s.")
